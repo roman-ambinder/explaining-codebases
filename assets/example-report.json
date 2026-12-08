@@ -1,0 +1,206 @@
+{
+  "title": "ratelimit: per-client request throttling",
+  "scope": "module internal/ratelimit (of api-gateway)",
+  "generated": "2026-12-08",
+  "purpose": {
+    "summary": "Stops any one client from flooding the gateway. Every request asks this module 'may this client go now?' and gets yes, or no plus how long to wait.",
+    "analogy": "A ticket machine at a deli counter that hands each customer a limited number of tickets per minute.",
+    "users": "The HTTP middleware in internal/http and the admin API that changes limits.",
+    "not": "It does not authenticate clients or decide prices; it only counts and refuses."
+  },
+  "capabilities": [
+    {
+      "name": "Token-bucket limiting",
+      "description": "Each client gets a bucket that refills at a steady rate; a request takes one token."
+    },
+    {
+      "name": "Shared state in Redis",
+      "description": "All gateway instances see the same counts, so limits hold across a cluster."
+    },
+    {
+      "name": "Fail-open fallback",
+      "description": "If Redis is down, requests pass and a local in-memory bucket takes over."
+    },
+    {
+      "name": "Live limit changes",
+      "description": "Admins can raise or lower a client's limit without a restart."
+    }
+  ],
+  "functional_requirements": [
+    {
+      "id": "FR-1",
+      "text": "Allow a request when the client's bucket has a token, and remove one token.",
+      "category": "Limiting",
+      "source": [
+        "internal/ratelimit/bucket.go:Take",
+        "internal/ratelimit/bucket_test.go:TestTakeConsumes"
+      ]
+    },
+    {
+      "id": "FR-2",
+      "text": "Refuse with a Retry-After value when the bucket is empty.",
+      "category": "Limiting",
+      "source": "internal/ratelimit/middleware.go:Handler"
+    }
+  ],
+  "non_functional_requirements": [
+    {
+      "id": "NFR-1",
+      "text": "A decision adds at most one Redis round trip (one Lua script call).",
+      "category": "Performance",
+      "source": "internal/ratelimit/redis.go:takeScript"
+    },
+    {
+      "id": "NFR-2",
+      "text": "Redis outage must not block traffic: fail open after a 50 ms timeout. (inferred from default; no test)",
+      "category": "Availability",
+      "source": "internal/ratelimit/config.go:DefaultTimeout"
+    }
+  ],
+  "components": [
+    {
+      "name": "Middleware",
+      "path": "internal/ratelimit/middleware.go",
+      "responsibility": "Wraps HTTP handlers and turns a refusal into a 429 response.",
+      "key_elements": [
+        "Handler",
+        "keyFor"
+      ],
+      "depends_on": [
+        "Limiter"
+      ]
+    },
+    {
+      "name": "Limiter",
+      "path": "internal/ratelimit/limiter.go",
+      "responsibility": "Chooses Redis or local bucket and returns the decision.",
+      "key_elements": [
+        "Limiter.Allow"
+      ],
+      "depends_on": [
+        "Redis store",
+        "Local bucket"
+      ]
+    },
+    {
+      "name": "Redis store",
+      "path": "internal/ratelimit/redis.go",
+      "responsibility": "Runs the atomic take-token script in Redis.",
+      "key_elements": [
+        "takeScript",
+        "Store.Take"
+      ],
+      "depends_on": [
+        "Redis"
+      ]
+    },
+    {
+      "name": "Local bucket",
+      "path": "internal/ratelimit/local.go",
+      "responsibility": "In-memory bucket used only while Redis is unreachable.",
+      "key_elements": [
+        "localBucket"
+      ],
+      "depends_on": []
+    },
+    {
+      "name": "Redis",
+      "path": "external service",
+      "responsibility": "Shared store holding every client's bucket.",
+      "depends_on": []
+    }
+  ],
+  "flows": [
+    {
+      "id": "request",
+      "name": "Flow 1: A request is checked",
+      "summary": "What happens between a request arriving and the gateway either passing it on or answering 429.",
+      "steps": [
+        {
+          "label": "Request arrives",
+          "detail": "HTTP middleware runs before the route handler",
+          "kind": "entry",
+          "source": "internal/ratelimit/middleware.go:Handler"
+        },
+        {
+          "label": "Build client key",
+          "detail": "API key if present, else client IP",
+          "kind": "step",
+          "source": "internal/ratelimit/middleware.go:keyFor"
+        },
+        {
+          "label": "Ask the limiter",
+          "detail": "Allow(key) returns ok and wait time",
+          "kind": "check",
+          "source": "internal/ratelimit/limiter.go:Allow",
+          "errors": [
+            "Redis timeout: fall back to local bucket"
+          ],
+          "children": [
+            {
+              "label": "Try Redis",
+              "detail": "Run take-token Lua script",
+              "kind": "external",
+              "source": "internal/ratelimit/redis.go:Store.Take",
+              "children": [
+                {
+                  "label": "Refill bucket",
+                  "detail": "tokens += elapsed × rate, capped",
+                  "kind": "store",
+                  "source": "internal/ratelimit/redis.go:takeScript"
+                },
+                {
+                  "label": "Take one token",
+                  "detail": "Return remaining and wait",
+                  "kind": "end",
+                  "source": "internal/ratelimit/redis.go:takeScript"
+                }
+              ]
+            },
+            {
+              "label": "Return decision",
+              "kind": "end",
+              "source": "internal/ratelimit/limiter.go:Allow"
+            }
+          ]
+        },
+        {
+          "label": "Act on the decision",
+          "detail": "The middleware branches on ok",
+          "kind": "check",
+          "via": "decision",
+          "source": "internal/ratelimit/middleware.go:Handler",
+          "branches": [
+            {
+              "when": "allowed",
+              "steps": [
+                {
+                  "label": "Call the route handler",
+                  "kind": "end",
+                  "source": "internal/ratelimit/middleware.go:Handler"
+                }
+              ]
+            },
+            {
+              "when": "refused",
+              "steps": [
+                {
+                  "label": "Answer 429",
+                  "detail": "Retry-After = wait time in seconds",
+                  "kind": "end",
+                  "source": "internal/ratelimit/middleware.go:Handler"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "glossary": [
+    {
+      "term": "Token bucket",
+      "meaning": "A counter that refills over time; each request spends one unit."
+    }
+  ]
+}
