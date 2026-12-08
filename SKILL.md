@@ -35,8 +35,8 @@ sub-flows). Never hand-draw SVG or write your own generator.
 5. **Look at it rendered.** Browsers often refuse `file://`, so serve the folder
    over HTTP on 127.0.0.1: through the harness's own server mechanism if it has one
    (for example `preview_start` with a launch.json), else
-   `python3 -m http.server 0 --bind 127.0.0.1` in the background (port 0 picks a free
-   port; the first log line names it). Wait ~3 s for the fade-in, click one `+` box,
+   `python3 -u -m http.server 0 --bind 127.0.0.1` in the background (port 0 picks a
+   free port; the first log line names it, `-u` so it is not buffered). Wait ~3 s for the fade-in, click one `+` box,
    confirm its sub-flow opens and no text spills out of a box. Stop the server after.
 6. **Reply** with the HTML path, the counts line `build.py` printed, and anything
    you could not confirm.

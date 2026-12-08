@@ -69,9 +69,17 @@ FILEISH = re.compile(r"^[\w./-]+\.[A-Za-z0-9]{1,8}$")
 
 
 def repo_files(root):
+    # Prefer git's view: tracked files only, no build output, no folder-name guessing.
+    try:
+        import subprocess
+        out = subprocess.run(["git", "-C", root, "ls-files"], capture_output=True, text=True, check=True).stdout.split("\n")
+        if any(out):
+            return [x for x in out if x]
+    except (OSError, subprocess.CalledProcessError):
+        pass
     out = []
     for d, dirs, files in os.walk(root):
-        dirs[:] = [x for x in dirs if x not in {".git", ".claude", "node_modules", "bin", "obj", "target", "dist", "vendor", ".venv"}]
+        dirs[:] = [x for x in dirs if x not in {".git", ".claude", "node_modules", "target", ".venv"}]
         out += [os.path.relpath(os.path.join(d, f), root).replace(os.sep, "/") for f in files]
     return out
 
